@@ -1,17 +1,33 @@
-#!/usr/bin/env python3
 """FlowScope Phase 4 - Markdown Export.
 
-Pure formatter: reads the self-contained blocks.json produced by Phase 3
-(Heuristics) and renders it as a readable Markdown transcript. Does NOT
-touch the raw session log or re-run terminal emulation -- that work was
-already done and persisted by Heuristics.
+Converts the structured blocks.json produced by Phase 3 (Heuristics)
+into a faithful, human-readable Markdown transcript.
 
-This is deliberate: once AI Classification (Phase 5) and AI Captions
-(Phase 6) start writing tags/captions into blocks.json, this exporter
-picks them up automatically just by reading the file, with no changes
-needed here.
+This module is intentionally deterministic and contains no AI logic.
 
-No dependency on pyte -- this module only touches JSON.
+Pipeline:
+
+    Recorder
+        ↓
+    Parser
+        ↓
+    Heuristics
+        ↓
+    blocks.json
+        ↓
+    Markdown Export
+        ↓
+    transcript.md
+
+The AI Curator is a separate Phase 5:
+
+    blocks.json
+        ↓
+    AI Curator
+        ↓
+    curated.md
+
+The raw session data and blocks.json remain unchanged by this module.
 """
 
 from __future__ import annotations
@@ -22,34 +38,111 @@ import sys
 from pathlib import Path
 
 
+# ---------------------------------------------------------------------------
+# Markdown helpers
+# ---------------------------------------------------------------------------
+
 def _safe_fence(content: str) -> str:
-    """Pick a backtick fence longer than any backtick run already inside
-    the content, so a command/output that happens to contain ``` doesn't
-    break out of the code block."""
-    longest = max((len(run) for run in re.findall(r"`+", content)), default=0)
+    """Return a Markdown code fence longer than any backtick run in content.
+
+    This prevents terminal output containing ``` from accidentally closing
+    the generated code block.
+    """
+
+    longest = max(
+        (
+            len(run)
+            for run in re.findall(r"`+", content)
+        ),
+        default=0,
+    )
+
     return "`" * max(3, longest + 1)
 
 
 def _render_block(block: dict) -> str:
-    content = f"$ {block['command']}"
-    if block.get("output"):
-        content += "\n" + "\n".join(block["output"])
+    """Render one command block as Markdown.
+
+    A command block contains:
+
+        command
+        output
+        started_at
+        ended_at
+
+    The prompt is intentionally not rendered because the command itself is
+    the useful part of the transcript.
+    """
+
+    command = str(block.get("command", ""))
+
+    content = f"$ {command}"
+
+    output = block.get("output", [])
+
+    if output:
+        content += "\n" + "\n".join(
+            str(line)
+            for line in output
+        )
+
     fence = _safe_fence(content)
 
-    lines = [f"{fence}console", content, fence]
+    return "\n".join(
+        [
+            f"{fence}console",
+            content,
+            fence,
+        ]
+    )
 
-    # Forward-compatible: render classification/caption fields once
-    # Phase 5/6 start adding them, without needing changes here.
-    if block.get("caption"):
-        lines.insert(0, f"**{block['caption']}**\n")
-    if block.get("tags"):
-        lines.append("\n" + ", ".join(f"`{t}`" for t in block["tags"]))
 
-    return "\n".join(lines)
+# ---------------------------------------------------------------------------
+# blocks.json loading
+# ---------------------------------------------------------------------------
 
+def _load_blocks(blocks_path: Path) -> dict:
+    """Load and validate a FlowScope blocks.json file."""
+
+    if not blocks_path.exists():
+        raise FileNotFoundError(
+            f"Blocks file not found: {blocks_path}"
+        )
+
+    try:
+        payload = json.loads(
+            blocks_path.read_text(
+                encoding="utf-8"
+            )
+        )
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"Invalid JSON in {blocks_path}: {exc}"
+        ) from exc
+
+    if not isinstance(payload, dict):
+        raise ValueError(
+            "blocks.json must contain a JSON object."
+        )
+
+    blocks = payload.get("blocks")
+
+    if not isinstance(blocks, list):
+        raise ValueError(
+            "blocks.json does not contain a valid 'blocks' list."
+        )
+
+    return payload
+
+
+# ---------------------------------------------------------------------------
+# Markdown rendering
+# ---------------------------------------------------------------------------
 
 def render_markdown(blocks_path: Path) -> str:
-    payload = json.loads(blocks_path.read_text(encoding="utf-8"))
+    """Render blocks.json as a faithful Markdown transcript."""
+
+    payload = _load_blocks(blocks_path)
 
     parts = [
         "# FlowScope Session Transcript",
@@ -65,28 +158,69 @@ def render_markdown(blocks_path: Path) -> str:
     ]
 
     for block in payload.get("blocks", []):
-        parts.append(_render_block(block))
+        parts.append(
+            _render_block(block)
+        )
         parts.append("")
 
     return "\n".join(parts).rstrip() + "\n"
 
 
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
 def main() -> None:
+    """Command-line entry point."""
+
     if len(sys.argv) < 2:
-        sys.exit(f"Usage: {sys.argv[0]} <blocks.json> [--out transcript.md]")
+        sys.exit(
+            f"Usage: {sys.argv[0]} "
+            "<blocks.json> [--out transcript.md]"
+        )
 
     blocks_path = Path(sys.argv[1])
-    out_path = None
+
+    out_path: Path | None = None
+
     if "--out" in sys.argv:
-        out_path = Path(sys.argv[sys.argv.index("--out") + 1])
+        out_index = sys.argv.index("--out")
 
-    markdown = render_markdown(blocks_path)
+        if out_index + 1 >= len(sys.argv):
+            sys.exit(
+                "Error: --out requires an output path."
+            )
 
-    if out_path:
-        out_path.write_text(markdown, encoding="utf-8")
-        print(f"Markdown written to {out_path}")
-    else:
-        print(markdown)
+        out_path = Path(
+            sys.argv[out_index + 1]
+        )
+
+    try:
+        markdown = render_markdown(
+            blocks_path
+        )
+
+        if out_path:
+            out_path.parent.mkdir(
+                parents=True,
+                exist_ok=True,
+            )
+
+            out_path.write_text(
+                markdown,
+                encoding="utf-8",
+            )
+
+            print(
+                f"Markdown written to {out_path}"
+            )
+        else:
+            print(markdown)
+
+    except Exception as exc:
+        sys.exit(
+            f"Error generating Markdown: {exc}"
+        )
 
 
 if __name__ == "__main__":

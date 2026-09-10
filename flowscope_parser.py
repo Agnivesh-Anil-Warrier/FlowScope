@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """FlowScope Phase 2 - Parser.
 
 Takes a raw session log (per-keystroke input/output events, full of ANSI
